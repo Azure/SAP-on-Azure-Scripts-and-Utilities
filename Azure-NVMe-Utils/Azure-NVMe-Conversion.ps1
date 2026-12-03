@@ -336,7 +336,7 @@ function Get-PlacementPeerStates {
     }
 }
 
-function Write-StartAllocationGuidance {
+function Write-VMFailureGuidance {
     [CmdletBinding()]
     param (
         [string]$FailureMessage,
@@ -346,19 +346,36 @@ function Write-StartAllocationGuidance {
     $isOverconstrained = $FailureMessage -match
         "OverconstrainedAllocationRequest|condition is too restrictive"
     $isCapacityFailure = $FailureMessage -match
-        "AllocationFailed|ZonalAllocationFailed|SkuNotAvailable|capacity"
+        "\b(AllocationFailed|ZonalAllocationFailed|SkuNotAvailable)\b"
     $isQuotaFailure = $FailureMessage -match
-        "quota|cores|OperationNotAllowed"
+        "\bquota\b|exceed.*(core|vCPU)|(core|vCPU).*limit"
+    $isCompatibilityFailure = $FailureMessage -match
+        "\b(NotSupported|InvalidParameter|InvalidParameterValue|PropertyChangeNotAllowed)\b|disk encryption.*not supported"
 
-    WriteRunLog -message "START FAILURE GUIDANCE" -category "IMPORTANT"
+    WriteRunLog -message "VM UPDATE/START FAILURE GUIDANCE" -category "IMPORTANT"
     if ($VMUpdateCompleted) {
-        WriteRunLog -message "The VM size/controller update has already completed; the VM is currently deallocated. This is an Azure allocation/start failure, not an OS preparation or NVMe boot failure." -category "IMPORTANT"
+        WriteRunLog -message "The requested VM size/controller was verified before the start attempt. Check the current power and provisioning state before taking recovery action." -category "IMPORTANT"
     }
     else {
-        WriteRunLog -message "The VM size/controller update did not complete; the VM remains deallocated on its original size/controller. This is an Azure placement/allocation failure, not an OS preparation failure." -category "IMPORTANT"
+        WriteRunLog -message "The VM size/controller update failed or could not be verified. Do not assume the original size/controller was retained." -category "IMPORTANT"
+    }
+    WriteRunLog -message "Check actual size/controller and power/provisioning state before retrying or starting the VM:" -category "IMPORTANT"
+    WriteRunLog -message "   Get-AzVM -ResourceGroupName `"$ResourceGroupName`" -Name `"$VMName`" | Select-Object HardwareProfile, StorageProfile, ProvisioningState" -category "IMPORTANT"
+    WriteRunLog -message "   Get-AzVM -ResourceGroupName `"$ResourceGroupName`" -Name `"$VMName`" -Status" -category "IMPORTANT"
+
+    if ($isCompatibilityFailure) {
+        WriteRunLog -message "Azure reported a configuration/feature compatibility rejection, not an allocation/capacity failure. Resolve the specific service error before retrying." -category "IMPORTANT"
+        WriteRunLog -message "For disk encryption errors, check ADE status, attached disks' EncryptionSettingsCollection.Enabled, EncryptionAtHost, and the target SKU's encryption support. SSE with platform-managed keys is not ADE; a disabled encryption-settings object alone does not prove active ADE." -category "IMPORTANT"
+        WriteRunLog -message "See the encryption compatibility section in Azure-NVMe-Utils/Readme.md. Do not clear encryption metadata, decrypt disks, or disable Trusted Launch as an automatic workaround. If ADE is disabled but Azure still rejects the update, contact Azure Support with the original error and correlation/request IDs." -category "IMPORTANT"
+        return
     }
 
-    if ($_availabilitySetId) {
+    if (-not ($isOverconstrained -or $isCapacityFailure -or $isQuotaFailure)) {
+        WriteRunLog -message "The failure is not identified as allocation/capacity or quota related. Review the original Azure error and Activity Log; do not infer a placement or OS preparation failure from HTTP status alone." -category "IMPORTANT"
+        return
+    }
+
+    if ($_availabilitySetId -and ($isOverconstrained -or $isCapacityFailure)) {
         WriteRunLog -message "Availability Set '$_availabilitySetName' constrains all members to compatible cluster capacity." -category "WARNING"
         if ($_runningAvailabilitySetPeers.Count -gt 0) {
             $_peerList = ($_runningAvailabilitySetPeers | ForEach-Object {
@@ -372,7 +389,7 @@ function Write-StartAllocationGuidance {
         WriteRunLog -message "After all Availability Set members are deallocated, retry the VM start so Azure can place the set on a cluster supporting '$VMSize'." -category "IMPORTANT"
     }
 
-    if ($_ppgId) {
+    if ($_ppgId -and ($isOverconstrained -or $isCapacityFailure)) {
         WriteRunLog -message "PPG '$_ppgName' restricts placement to its current low-latency capacity scope." -category "WARNING"
         if ($_runningPpgPeers.Count -gt 0) {
             $_peerList = ($_runningPpgPeers | ForEach-Object {
@@ -387,13 +404,10 @@ function Write-StartAllocationGuidance {
     }
 
     if ($isQuotaFailure) {
-        WriteRunLog -message "The error indicates quota pressure. Deallocate unused VMs or request a regional/family vCPU quota increase before retrying." -category "IMPORTANT"
+        WriteRunLog -message "The error indicates quota pressure. Review regional/family vCPU usage and request a quota increase or choose a size within quota before retrying." -category "IMPORTANT"
     }
     elseif ($isOverconstrained -or $isCapacityFailure) {
         WriteRunLog -message "The error indicates placement/capacity constraints. Retry after addressing AvSet/PPG peers; otherwise try another compatible SKU, zone, or region, or retry when capacity is available." -category "IMPORTANT"
-    }
-    else {
-        WriteRunLog -message "Review the Azure allocation error below, resolve the reported capacity/placement constraint, and retry the start." -category "IMPORTANT"
     }
 
     if ($VMUpdateCompleted) {
@@ -402,19 +416,19 @@ function Write-StartAllocationGuidance {
         WriteRunLog -message "Do not rerun the SCSI-to-NVMe preparation while the VM is already configured for '$NewControllerType' on '$VMSize'." -category "IMPORTANT"
     }
     else {
-        WriteRunLog -message "After resolving the placement constraint, restart the VM on its original configuration:" -category "IMPORTANT"
+        WriteRunLog -message "After resolving the reported constraint, confirm the actual VM configuration and OS readiness before starting:" -category "IMPORTANT"
         WriteRunLog -message "   Start-AzVM -ResourceGroupName `"$ResourceGroupName`" -Name `"$VMName`"" -category "IMPORTANT"
         $_rerunCommand = ".\Azure-NVMe-Conversion.ps1 -ResourceGroupName `"$ResourceGroupName`" -VMName `"$VMName`" -NewControllerType $NewControllerType -VMSize `"$VMSize`""
         if ($StartVM) { $_rerunCommand += " -StartVM" }
         if ($FixOperatingSystemSettings) { $_rerunCommand += " -FixOperatingSystemSettings" }
         if ($IgnoreOSCheck) { $_rerunCommand += " -IgnoreOSCheck" }
         if ($WriteLogfile) { $_rerunCommand += " -WriteLogfile" }
-        WriteRunLog -message "Then rerun the conversion (the SCSI boot can recreate StartOverride):" -category "IMPORTANT"
+        WriteRunLog -message "If the VM is still on its original configuration, rerun the conversion after recovery (a SCSI boot can recreate StartOverride):" -category "IMPORTANT"
         WriteRunLog -message "   $_rerunCommand" -category "IMPORTANT"
     }
 
     if ($NewControllerType -eq "NVMe" -and $VMUpdateCompleted) {
-        WriteRunLog -message "Only use rollback if you decide not to resolve the allocation issue:" -category "IMPORTANT"
+        WriteRunLog -message "Only use rollback if you decide not to resolve the reported constraint:" -category "IMPORTANT"
         WriteRunLog -message "   .\Azure-NVMe-Conversion.ps1 -ResourceGroupName `"$ResourceGroupName`" -VMName `"$VMName`" -NewControllerType SCSI -VMSize `"$script:_original_vm_size`" -StartVM" -category "IMPORTANT"
     }
 }
@@ -2277,14 +2291,16 @@ try {
     } while (-not $_updateComplete -and (Get-Date) -lt $_updateDeadline)
 
     if (-not $_updateComplete) {
-        throw "VM update did not complete within 3 minutes: size=$($_VM.HardwareProfile.VmSize), controller=$_updatedControllerType. Check Availability Set/PPG peer state and target-SKU capacity."
+        throw "VM update did not complete within 3 minutes: size=$($_VM.HardwareProfile.VmSize), controller=$_updatedControllerType. Check the current provisioning state and Azure Activity Log."
     }
     WriteRunLog -message "VM $VMName updated"
 } catch {
     WriteRunLog -message "Error updating VM $VMName" -category "ERROR"
-    Write-StartAllocationGuidance -FailureMessage $_.Exception.Message `
+    $_failureMessage = (@($_.Exception.Message, $_.ErrorDetails.Message) |
+        Where-Object { $_ } | Select-Object -Unique) -join "`n"
+    WriteRunLog -message $_failureMessage -category "ERROR"
+    Write-VMFailureGuidance -FailureMessage $_failureMessage `
         -VMUpdateCompleted $false
-    WriteRunLog $_.Exception.Message "ERROR"
     exit 1
 }
 
@@ -2419,13 +2435,15 @@ if ($StartVM) {
         }
         else {
             WriteRunLog -message "Error starting VM $VMName" -category "ERROR"
-            Write-StartAllocationGuidance -FailureMessage "Start-AzVM returned status '$($_startvm.Status)'"
+            Write-VMFailureGuidance -FailureMessage "Start-AzVM returned status '$($_startvm.Status)'"
             exit 1
         }
     } catch {
         WriteRunLog -message "Error starting VM $VMName" -category "ERROR"
-        Write-StartAllocationGuidance -FailureMessage $_.Exception.Message
-        WriteRunLog $_.Exception.Message "ERROR"
+        $_failureMessage = (@($_.Exception.Message, $_.ErrorDetails.Message) |
+            Where-Object { $_ } | Select-Object -Unique) -join "`n"
+        WriteRunLog -message $_failureMessage -category "ERROR"
+        Write-VMFailureGuidance -FailureMessage $_failureMessage
         exit 1
     }
 }
